@@ -1,0 +1,75 @@
+---
+title: "Building a Reproducible dbGaP Submission Workflow for HuBMAP and SenNet"
+author: "Dominic Bordelon"
+date: "2026-12-16"
+categories: [open science, research software engineering, data curation, metadata]
+format:
+  html:
+    toc: true
+---
+
+## Overview
+
+As part of my work as a Data Curator for NIH-funded consortial data repositories, I help prepare [Human BioMolecular Atlas Program (HuBMAP)](https://hubmapconsortium.org/) and [Cellular Senescence Network (SenNet)](https://sennetconsortium.org/) data for submission to the [Database of Genotypes and Phenotypes (dbGaP)](https://dbgap.ncbi.nlm.nih.gov/home/). The task sounds like a handoff, but in practice it is a translation and reconciliation problem: dataset, sample, library, and file records must be selected from consortium APIs, mapped to dbGaP's required structures, and packaged into files that a curator can review and submit with confidence.
+
+This case study describes a notebook-based workflow and accompanying agent skill I built to make that process reproducible. The goal was not to automate away human judgment, but rather to make the technical steps inspectable, rerunnable, and safe enough for both technical and non-technical stakeholders to trust.
+
+## The Problem
+
+dbGaP submission is a chain of handoffs rather than a single export. A submission run may start with an eligibility query for published, protected datasets, then move through subject/sample tables, sequence metadata, checksum-backed file manifests, file transfer lists, and post-ingestion field updates. Each stage has different identity rules.
+
+A dataset is not the same thing as a sample. A multi-assay parent dataset may contain component datasets that represent different analytes. A library record in a workbook may need to be matched to files discovered through an API. A checksum can reveal duplicate or missing file records that look plausible in a spreadsheet. When these relationships are handled manually, errors tend to be quiet: a row dropped by a join, a file outside a paged API result, or a stale local path copied from an earlier run.
+
+The existing process—partly inherited by me, and partly further developed by myself—already had domain knowledge encoded in Jupyter notebooks and standard operating procedures. The challenge was to turn that knowledge into a workflow that could be run for one study-version at a time, reviewed by another person, and validated before submission.
+
+## Workflow Design
+
+The repository is organized around five notebooks, a shared Python configuration loader, controlled-term mappings, and validation scripts.
+
+| Notebook | Purpose | Primary output |
+|------------------------|------------------------|------------------------|
+| 1\. Eligible datasets report | Find published, protected datasets eligible for submission | Review report for scoping |
+| 2\. Subject/sample tables | Build cumulative [dbGaP subject and sample tables](https://www.ncbi.nlm.nih.gov/gap/docs/submissionguide/#7-what-is-a-phenotype-dataset-ds) and a UUID manifest | 2a/3a/5a/6a-style phenotype tables plus manifest |
+| 3\. Sequence metadata | Fill the curator-issued [sequence metadata workbook](https://www.ncbi.nlm.nih.gov/gap/docs/submissionguide/#aSRA) | Filled workbook and supporting CSV reports |
+| 4\. File transfer list | Build source-to-destination paths for protected files | Transfer list TSV |
+| 5\. dbGaP field updates | Prepare records for post-ingestion database updates | Update table |
+
+Notebooks 2-5 are intentionally config-driven. A small JSON run configuration defines the [study accession number](https://www.ncbi.nlm.nih.gov/gap/docs/submissionguide/#phsgloss), version, consortium, group names, optional organ filters, optional explicit dataset IDs, workbook paths, and output targets. The notebooks load this configuration through `dbgap_config.py` and print the active run context before work begins. This keeps study-specific values out of notebook source cells and makes the selected scope visible in the execution record.
+
+The workflow also separates automated work from human gates. The notebooks and scripts produce and validate files. They do not upload to the dbGaP Submission Portal, request provider approvals, transfer protected files, or update downstream databases. Those steps remain explicit handoffs because they carry operational and policy responsibilities that should not be hidden inside code.
+
+## Configuration and Safety Boundaries
+
+Two constraints shaped the implementation: reproducibility and data safety.
+
+For reproducibility, one run means one study-version. The active configuration can be selected with an environment variable (`DBGAP_RUN_CONFIG`), and project-root resolution allows notebooks to be launched outside the repository without hardcoded paths. Optional fields handle real submission cases without forking the workflow. For example, an explicit `dataset_ids` list can make a known submission scope authoritative, while an empty list preserves the normal group/organs discovery mode. Multi-assay parent IDs can be expanded to component datasets when needed, and previous-submission reconciliation can be skipped deliberately in ID-scoped runs.
+
+For safety, credentials and study data are treated as environment inputs, not repository content. The notebooks read HuBMAP and SenNet tokens from `HUBMAP_TOKEN` and `SENNET_TOKEN`; missing tokens fail clearly rather than encouraging pasted secrets. The public repository excludes generated study outputs, local run configs, curator-issued templates, internal documents, and files containing study or sample identifiers. A preflight script checks notebook structure, token handling, config presence, and expected paths before execution. A public-release check scans tracked files for common leak patterns before publishing.
+
+## Identity, Cardinality, and Evidence
+
+The main technical lesson from this work is that metadata workflows fail at identity boundaries. The code therefore treats every join as a claim that must be justified.
+
+When notebook 2 builds subject and sample tables, it has to preserve the relationship between consortium entities and dbGaP identifiers while accounting for both single-assay and multi-assay datasets. When notebook 3 builds sequence metadata, it combines dataset metadata, controlled-term mappings, file metadata, and workbook structure. Those steps are not simple table merges. A file search result may be keyed by a parent dataset UUID, while the sequence rows are represented by component datasets with different analytes. If the merge key is too coarse, rows collide; if it is too narrow, valid files disappear.
+
+The fix was to make those assumptions explicit. SenNet file discovery was scoped to both parent and component dataset UUIDs, then normalized back to the expected parent identifier. For shared-parent multi-assay cases, library matching uses analyte-aware logic so RNA and ATAC components do not overwrite each other. File search pagination was also changed to follow `search_after` until exhaustion, because a fixed two-page fetch could silently miss files that were present in the index but outside the first pages.
+
+I also chose to make failures produce evidence. Instead of dropping problematic records, the workflow writes reports such as missing files, missing reads, duplicate checksums, and out-of-scope datasets. In one recent SenNet run, two libraries had no discoverable sequence files. Rather than inserting placeholder filenames into the submission workbook, the workflow reported them in `missing-files.csv` and excluded those rows from the filled sequence-data sheet. That preserved a useful audit trail: the validator could pass, and the curator could still see exactly what was missing and why.
+
+## Validation and Review
+
+Validation is layered because no single check covers the whole submission.
+
+The first layer is preflight. It confirms that the selected run config is readable, required files exist, notebooks still contain the expected config-driven structure, and tokens are not hardcoded.
+
+The second layer is deterministic output validation. The validator inspects study outputs and reports `PASS`, `WARN`, or `FAIL` with the affected file, check, count, and action. It checks core table presence and columns, data dictionary coverage, key uniqueness, cross-table subject/sample consistency, sequence workbook structure, required sequence fields, file-column pairing, checksum uniqueness, filename uniqueness, and controlled-term mappings.
+
+The third layer is human review. Some decisions are not safe to automate fully: whether a missing file reflects an upstream metadata issue, whether a non-reference library should be included, or whether a dbGaP-controlled value is the right semantic mapping for a consortium term. The skill documentation includes runbooks and checklists for those cases, so the review criteria are visible alongside the code.
+
+This split is important for stakeholders who do not read notebooks. A project lead or curator does not need to inspect every Pandas merge to understand the state of a run. They need to know which study-version was used, what inputs were in scope, which checks passed, which exceptions were reported, and where human approval is still required.
+
+## Why This Matters
+
+The project sits at the intersection of data curation, research software engineering, and operational trust. It reflects the kind of work I have done across HuBMAP and SenNet: translating metadata across repositories, using APIs and controlled vocabularies to make heterogeneous systems interoperable, and building tools that reduce friction without obscuring provenance.
+
+For prospective clients, the technical signal is not just Python or notebooks. It is the habit of modeling a messy real-world workflow as a set of explicit invariants: one run, one scope; every identity change checked; every manual gate visible; every output validated. That approach scales beyond dbGaP. Any regulated or high-stakes data pipeline benefits from the same discipline: make assumptions executable, make exceptions legible, and keep the evidence close to the result.
